@@ -12,9 +12,22 @@ use tokio::sync::Notify;
 
 use crate::sqlcipher_key::SqlcipherKey;
 
+const BUSY_TIMEOUT_MS: u64 = 10_000;
+const _: () = assert!(BUSY_TIMEOUT_MS > 0);
+
 pub(crate) type Pool = managed::Pool<Manager>;
 pub(crate) type Object = managed::Object<Manager>;
 pub(crate) type PoolError = managed::PoolError<sqlite_thin::Error>;
+
+/// Database target managed by [`Manager`].
+///
+/// An in-memory database lives inside a single connection, so once opened it
+/// must never be silently reopened as a fresh empty database.
+#[derive(Debug)]
+enum Target {
+    File(String),
+    Memory { initialized: AtomicBool },
+}
 
 /// Failure to run a closure on a pooled SQLite connection.
 #[derive(Debug, thiserror::Error)]
@@ -29,7 +42,7 @@ pub(crate) enum InteractError {
 
 /// Physical connections that are open or still closing, including detached ones.
 #[derive(Debug, Default)]
-pub(crate) struct OpenConnections {
+struct OpenConnections {
     count: Mutex<usize>,
     closed: Notify,
 }
@@ -40,7 +53,7 @@ impl OpenConnections {
     }
 
     /// Wait until every connection has finished closing.
-    pub(crate) async fn wait_closed(&self) {
+    async fn wait_closed(&self) {
         loop {
             let closed = self.closed.notified();
             tokio::pin!(closed);
@@ -60,7 +73,11 @@ struct OpenGuard(Arc<OpenConnections>);
 
 impl OpenGuard {
     fn new(open: Arc<OpenConnections>) -> Self {
-        *open.count() += 1;
+        let mut count = open.count();
+        *count = count
+            .checked_add(1)
+            .expect("open connection count overflow");
+        drop(count);
         Self(open)
     }
 }
@@ -68,7 +85,9 @@ impl OpenGuard {
 impl Drop for OpenGuard {
     fn drop(&mut self) {
         let mut count = self.0.count();
-        *count = count.saturating_sub(1);
+        *count = count
+            .checked_sub(1)
+            .expect("open connection count underflow");
         if *count == 0 {
             self.0.closed.notify_waiters();
         }
@@ -161,28 +180,39 @@ impl Drop for SqliteHandle {
 /// Opens SQLite connections for a Deadpool pool.
 #[derive(Debug)]
 pub(crate) struct Manager {
-    path: Option<String>,
+    target: Target,
     password: Option<SqlcipherKey>,
-    runtime: Handle,
     open: Arc<OpenConnections>,
-    initialized: Arc<AtomicBool>,
 }
 
 impl Manager {
-    pub(crate) fn new(
-        path: Option<String>,
-        password: Option<SqlcipherKey>,
-        runtime: Handle,
-        open: Arc<OpenConnections>,
-        initialized: Arc<AtomicBool>,
-    ) -> Self {
+    pub(crate) fn new(path: Option<String>, password: Option<SqlcipherKey>) -> Self {
+        let target = match path {
+            Some(path) => Target::File(path),
+            None => Target::Memory {
+                initialized: AtomicBool::new(false),
+            },
+        };
         Self {
-            path,
+            target,
             password,
-            runtime,
-            open,
-            initialized,
+            open: Arc::new(OpenConnections::default()),
         }
+    }
+
+    pub(crate) fn is_in_memory(&self) -> bool {
+        matches!(self.target, Target::Memory { .. })
+    }
+
+    pub(crate) fn is_memory_initialized(&self) -> bool {
+        match &self.target {
+            Target::File(_) => false,
+            Target::Memory { initialized } => initialized.load(Ordering::Acquire),
+        }
+    }
+
+    pub(crate) async fn wait_closed(&self) {
+        self.open.wait_closed().await;
     }
 }
 
@@ -228,7 +258,7 @@ fn open_connection(
         "#,
     )?;
 
-    conn.busy_timeout(Duration::from_secs(10))?;
+    conn.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))?;
 
     Ok(Closer {
         conn: Arc::new(Mutex::new(Some(conn))),
@@ -241,23 +271,39 @@ impl managed::Manager for Manager {
     type Error = sqlite_thin::Error;
 
     async fn create(&self) -> Result<SqliteHandle, sqlite_thin::Error> {
-        let in_memory = self.path.is_none();
-        if in_memory && self.initialized.load(Ordering::Acquire) {
-            // Handing out a fresh, empty database would silently drop every
-            // previous write, so make all later operations fail instead.
-            tracing::error!("In-memory SQLite connection was discarded; its database is lost");
-            return Err(sqlite_thin::Error::SqliteFailure(
+        let runtime = Handle::try_current().map_err(|_| {
+            sqlite_thin::Error::SqliteFailure(
                 SqliteError::new(ffi::SQLITE_CANTOPEN),
-                Some("in-memory database was lost after its connection was discarded".to_owned()),
-            ));
-        }
+                Some("SQLite operations require a Tokio runtime".to_owned()),
+            )
+        })?;
 
-        let path = self.path.clone();
+        let path = match &self.target {
+            Target::File(path) => Some(path.clone()),
+            Target::Memory { initialized } => {
+                if initialized.load(Ordering::Acquire) {
+                    // Handing out a fresh, empty database would silently drop every
+                    // previous write, so make all later operations fail instead.
+                    tracing::error!(
+                        "In-memory SQLite connection was discarded; its database is lost"
+                    );
+                    return Err(sqlite_thin::Error::SqliteFailure(
+                        SqliteError::new(ffi::SQLITE_CANTOPEN),
+                        Some(
+                            "in-memory database was lost after its connection was discarded"
+                                .to_owned(),
+                        ),
+                    ));
+                }
+                None
+            }
+        };
+
         let password = self.password.clone();
         // Count the connection before opening it, so a cancelled checkout
         // still waits for the open connection to close.
         let open = OpenGuard::new(self.open.clone());
-        let closer = blocking_runtime(&self.runtime)
+        let closer = runtime
             .spawn_blocking(move || open_connection(path.as_deref(), password.as_ref(), open))
             .await
             .map_err(|_| {
@@ -266,12 +312,16 @@ impl managed::Manager for Manager {
                     Some("SQLite open task failed".to_owned()),
                 )
             })??;
-        if in_memory {
-            self.initialized.store(true, Ordering::Release);
+        if let Target::Memory { initialized } = &self.target {
+            let was_initialized = initialized.swap(true, Ordering::AcqRel);
+            assert!(
+                !was_initialized,
+                "in-memory SQLite pool must not initialize more than once"
+            );
         }
         Ok(SqliteHandle {
             closer: Some(closer),
-            runtime: self.runtime.clone(),
+            runtime,
         })
     }
 

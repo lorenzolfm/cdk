@@ -1,7 +1,6 @@
 //! Deadpool-backed [`SqlBackend`] for SQLite.
 
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,7 +12,15 @@ use tokio::sync::RwLock;
 
 use super::common::Config;
 use super::connection::{SqliteConnection, SqliteTransaction};
-use super::manager::{Manager, OpenConnections, Pool, PoolError};
+use super::manager::{Manager, Pool, PoolError};
+
+const IN_MEMORY_POOL_SIZE_MAX: usize = 1;
+const FILE_POOL_SIZE_MAX: usize = 20;
+const POOL_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+const POOL_CREATE_TIMEOUT: Duration = Duration::from_secs(10);
+
+const _: () = assert!(IN_MEMORY_POOL_SIZE_MAX == 1);
+const _: () = assert!(FILE_POOL_SIZE_MAX > IN_MEMORY_POOL_SIZE_MAX);
 
 pub(crate) fn database_error<E>(error: E) -> Error
 where
@@ -31,9 +38,6 @@ pub struct SqliteBackend {
 #[derive(Debug)]
 pub(crate) struct BackendInner {
     pool: Pool,
-    open: Arc<OpenConnections>,
-    in_memory: bool,
-    initialized: Arc<AtomicBool>,
     // Read guards cover in-flight acquisitions, checked-out leases, and async
     // rollback cleanup. `close` takes the write guard before draining idle
     // connections from Deadpool and waiting for every physical connection to
@@ -47,7 +51,7 @@ impl BackendInner {
     }
 
     pub(crate) fn discard_memory(&self) {
-        if self.in_memory {
+        if self.pool.manager().is_in_memory() {
             self.pool.close();
         }
     }
@@ -56,7 +60,7 @@ impl BackendInner {
 impl fmt::Debug for SqliteBackend {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SqliteBackend")
-            .field("in_memory", &self.inner.in_memory)
+            .field("in_memory", &self.inner.pool().manager().is_in_memory())
             .field("status", &self.inner.pool().status())
             .finish()
     }
@@ -69,33 +73,26 @@ impl SqlBackend for SqliteBackend {
     type Transaction = SqliteTransaction;
 
     fn new(config: Config) -> Result<Self, Error> {
-        let runtime = tokio::runtime::Handle::try_current().map_err(database_error)?;
-        let in_memory = config.path.is_none();
-        let initialized = Arc::new(AtomicBool::new(false));
-        let open = Arc::new(OpenConnections::default());
-        let manager = Manager::new(
-            config.path,
-            config.password,
-            runtime,
-            open.clone(),
-            initialized.clone(),
-        );
+        let manager = Manager::new(config.path, config.password);
+        let max_size = if manager.is_in_memory() {
+            IN_MEMORY_POOL_SIZE_MAX
+        } else {
+            FILE_POOL_SIZE_MAX
+        };
         let pool = Pool::builder(manager)
             .runtime(Runtime::Tokio1)
-            .max_size(if in_memory { 1 } else { 20 })
+            .max_size(max_size)
             .timeouts(Timeouts {
-                wait: Some(Duration::from_secs(5)),
-                create: Some(Duration::from_secs(10)),
-                recycle: Some(Duration::from_secs(10)),
+                wait: Some(POOL_WAIT_TIMEOUT),
+                create: Some(POOL_CREATE_TIMEOUT),
+                // `Manager::recycle` is synchronous and never yields.
+                recycle: None,
             })
             .build()
             .map_err(database_error)?;
         Ok(Self {
             inner: Arc::new(BackendInner {
                 pool,
-                open,
-                in_memory,
-                initialized,
                 lifecycle: Arc::new(RwLock::new(())),
             }),
         })
@@ -114,8 +111,7 @@ impl SqlBackend for SqliteBackend {
         let object = match self.inner.pool().get().await {
             Ok(object) => object,
             Err(error) => {
-                if self.inner.in_memory
-                    && self.inner.initialized.load(Ordering::Acquire)
+                if self.inner.pool().manager().is_memory_initialized()
                     && !matches!(error, PoolError::Timeout(TimeoutType::Wait))
                 {
                     self.inner.pool().close();
@@ -136,9 +132,11 @@ impl SqlBackend for SqliteBackend {
         // Drain any idle connections that `Pool::close` could not remove while
         // a permit was held by a returning or cancelled borrower.
         self.inner.pool.retain(|_, _| false);
+        assert!(self.inner.pool.is_closed());
+        assert_eq!(self.inner.pool.status().size, 0);
         // Also wait for connections closing on blocking workers, including
         // connections detached after failed cleanup or cancelled creation.
-        self.inner.open.wait_closed().await;
+        self.inner.pool.manager().wait_closed().await;
         Ok(())
     }
 }

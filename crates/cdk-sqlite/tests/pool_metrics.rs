@@ -32,10 +32,11 @@ fn cleanup_count(outcome: &str, discarded: bool) -> f64 {
         .filter(|family| family.name() == name)
         .flat_map(|family| family.get_metric())
         .filter(|metric| {
-            metric
-                .get_label()
+            let labels = metric.get_label();
+            labels
                 .iter()
-                .any(|label| label.value() == outcome)
+                .any(|label| label.name() == "backend" && label.value() == "sqlite")
+                && labels.iter().any(|label| label.value() == outcome)
         })
         .map(|metric| metric.get_counter().value())
         .sum()

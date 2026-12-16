@@ -49,15 +49,6 @@ enum FinishCommand {
     Rollback,
 }
 
-impl FinishCommand {
-    fn as_sql(self) -> &'static str {
-        match self {
-            Self::Commit => "COMMIT",
-            Self::Rollback => "ROLLBACK",
-        }
-    }
-}
-
 /// Owned checkout resources whose drop order releases the pooled connection
 /// before updating active-connection metrics and releasing the close barrier.
 #[derive(Debug)]
@@ -67,6 +58,37 @@ struct CheckedOut {
     // Drop after `object` and `_metrics` so `close` only completes once the
     // pooled connection and active-connection gauge have been released.
     _lifecycle: OwnedRwLockReadGuard<()>,
+}
+
+impl CheckedOut {
+    fn release(self, owner: &BackendInner, outcome: CleanupOutcome) {
+        let Self {
+            object,
+            _metrics,
+            _lifecycle,
+        } = self;
+        outcome.record(DbBackend::Sqlite);
+        match outcome {
+            CleanupOutcome::RolledBack => drop(object),
+            CleanupOutcome::Discarded(_) => {
+                owner.discard_memory();
+                drop(Object::take(object));
+            }
+        }
+        drop(_metrics);
+        drop(_lifecycle);
+    }
+}
+
+/// Lifecycle state of a checked-out Deadpool lease.
+#[derive(Debug)]
+enum LeaseState {
+    /// Connection is in autocommit mode with no blocking closure running.
+    Clean,
+    /// Connection has (or may have) an open transaction, with no closure running.
+    InTransaction,
+    /// A blocking closure is currently running on this connection.
+    InFlight(oneshot::Receiver<()>),
 }
 
 /// One Deadpool checkout.
@@ -79,8 +101,7 @@ struct CheckedOut {
 #[derive(Debug)]
 struct Lease {
     checkout: Option<CheckedOut>,
-    dirty: bool,
-    pending: Option<oneshot::Receiver<()>>,
+    state: LeaseState,
     owner: Arc<BackendInner>,
 }
 
@@ -96,13 +117,14 @@ impl Lease {
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        if !self.dirty {
-            return;
-        }
+        let pending = match std::mem::replace(&mut self.state, LeaseState::Clean) {
+            LeaseState::Clean => return,
+            LeaseState::InTransaction => None,
+            LeaseState::InFlight(pending) => Some(pending),
+        };
         let Some(checkout) = self.checkout.take() else {
             return;
         };
-        let pending = self.pending.take();
         let owner = self.owner.clone();
         match tokio::runtime::Handle::try_current() {
             Ok(runtime) => {
@@ -113,6 +135,7 @@ impl Drop for Lease {
                         // closure. Wait for that closure before rolling back,
                         // including when it has not started running yet.
                         if let Some(pending) = pending {
+                            // The sender signals completion exclusively by dropping.
                             let _ = pending.await;
                         }
                         cleanup
@@ -141,8 +164,10 @@ impl Drop for Lease {
             Err(_) => {
                 // Without a runtime, detach the connection immediately while
                 // keeping the `object` -> `_metrics` -> `_lifecycle` drop order.
-                Cleanup::new(checkout, owner)
-                    .finish(CleanupOutcome::Discarded(DiscardReason::RuntimeUnavailable));
+                checkout.release(
+                    &owner,
+                    CleanupOutcome::Discarded(DiscardReason::RuntimeUnavailable),
+                );
             }
         }
     }
@@ -151,48 +176,40 @@ impl Drop for Lease {
 /// A dirty connection waiting for asynchronous rollback. Dropping it before
 /// [`Self::finish`] detaches the connection from the pool as cancelled.
 struct Cleanup {
-    object: Option<Object>,
+    checkout: Option<CheckedOut>,
     owner: Arc<BackendInner>,
-    _metrics: ConnectionMetrics,
-    _lifecycle: OwnedRwLockReadGuard<()>,
 }
 
 impl Cleanup {
     fn new(checkout: CheckedOut, owner: Arc<BackendInner>) -> Self {
         Self {
-            object: Some(checkout.object),
+            checkout: Some(checkout),
             owner,
-            _metrics: checkout._metrics,
-            _lifecycle: checkout._lifecycle,
         }
     }
 
     fn object(&self) -> &Object {
-        self.object
+        &self
+            .checkout
             .as_ref()
-            .expect("cleanup owns its connection until finish or drop")
+            .expect("cleanup owns its checkout until finish or drop")
+            .object
     }
 
     fn finish(mut self, outcome: CleanupOutcome) {
-        if let Some(object) = self.object.take() {
-            outcome.record(DbBackend::Sqlite);
-            match outcome {
-                CleanupOutcome::RolledBack => drop(object),
-                CleanupOutcome::Discarded(_) => {
-                    self.owner.discard_memory();
-                    drop(Object::take(object));
-                }
-            }
+        if let Some(checkout) = self.checkout.take() {
+            checkout.release(&self.owner, outcome);
         }
     }
 }
 
 impl Drop for Cleanup {
     fn drop(&mut self) {
-        if let Some(object) = self.object.take() {
-            CleanupOutcome::Discarded(DiscardReason::TaskCancelled).record(DbBackend::Sqlite);
-            self.owner.discard_memory();
-            drop(Object::take(object));
+        if let Some(checkout) = self.checkout.take() {
+            checkout.release(
+                &self.owner,
+                CleanupOutcome::Discarded(DiscardReason::TaskCancelled),
+            );
         }
     }
 }
@@ -223,8 +240,7 @@ impl SqliteConnection {
                     _metrics: ConnectionMetrics::acquired(),
                     _lifecycle: lifecycle,
                 }),
-                dirty: false,
-                pending: None,
+                state: LeaseState::Clean,
                 owner,
             })),
         }
@@ -240,31 +256,33 @@ impl SqliteConnection {
         T: Send + 'static,
         F: FnOnce(&mut Connection) -> Result<T, Error> + Send + 'static,
     {
+        tokio::runtime::Handle::try_current()
+            .map_err(|_| Error::Internal("SQLite operations require a Tokio runtime".to_owned()))?;
         let mut slot = self.lease.lock().await;
         // Taking the lease means cancellation leaves this adapter unusable and
         // hands its connection to rollback, even when the adapter survives.
         let mut lease = slot
             .take()
             .ok_or_else(|| database_error(ConnectionError::Consumed))?;
-        lease.dirty = true;
         let (finished, pending) = oneshot::channel();
-        lease.pending = Some(pending);
+        lease.state = LeaseState::InFlight(pending);
         let result = lease
             .object()
             .interact(move |conn| {
                 // Dropping the sender signals completion even when operation panics.
                 let _finished = finished;
-                operation(conn)
+                let output = operation(conn);
+                (output, conn.is_autocommit())
             })
             .await;
-        lease.pending = None;
-        let result = result.map_err(interact_error)?;
-        lease.dirty = match scope {
-            Scope::Autocommit => false,
-            Scope::Transaction => true,
+        lease.state = LeaseState::InTransaction;
+        let (output, is_autocommit) = result.map_err(interact_error)?;
+        lease.state = match scope {
+            Scope::Autocommit if is_autocommit => LeaseState::Clean,
+            Scope::Autocommit | Scope::Transaction => LeaseState::InTransaction,
         };
         *slot = Some(lease);
-        result
+        output
     }
 }
 
@@ -272,25 +290,18 @@ impl SqliteConnection {
 impl SqlConnection for SqliteConnection {
     type Transaction = SqliteTransaction;
 
-    async fn begin_transaction(mut self) -> Result<Self::Transaction, Error> {
-        let started = self
-            .run(Scope::Transaction, |conn| {
-                match conn.execute_batch("BEGIN IMMEDIATE") {
-                    Ok(()) => Ok(Ok(())),
-                    Err(error) => Ok(Err((database_error(error), conn.is_autocommit()))),
-                }
-            })
-            .await?;
-        match started {
-            Ok(()) => Ok(SqliteTransaction(self)),
-            Err((error, true)) => {
-                if let Some(lease) = self.lease.get_mut().as_mut() {
-                    lease.dirty = false;
-                }
-                Err(error)
-            }
-            Err((error, false)) => Err(error),
-        }
+    async fn begin_transaction(self) -> Result<Self::Transaction, Error> {
+        self.run(Scope::Autocommit, |conn| {
+            conn.execute_batch("BEGIN IMMEDIATE")
+                .map_err(database_error)?;
+            assert!(
+                !conn.is_autocommit(),
+                "BEGIN IMMEDIATE must leave autocommit mode"
+            );
+            Ok(())
+        })
+        .await?;
+        Ok(SqliteTransaction(self))
     }
 }
 
@@ -342,26 +353,39 @@ pub struct SqliteTransaction(SqliteConnection);
 
 impl SqliteTransaction {
     async fn finish(mut self, command: FinishCommand) -> Result<(), Error> {
+        tokio::runtime::Handle::try_current()
+            .map_err(|_| Error::Internal("SQLite operations require a Tokio runtime".to_owned()))?;
         let mut lease = self
             .0
             .lease
             .get_mut()
             .take()
             .ok_or_else(|| database_error(ConnectionError::Consumed))?;
-        lease.dirty = true;
         let (finished, pending) = oneshot::channel();
-        lease.pending = Some(pending);
+        lease.state = LeaseState::InFlight(pending);
         let result = lease
             .object()
             .interact(move |conn| {
                 let _finished = finished;
-                conn.execute_batch(command.as_sql()).map_err(database_error)
+                let output = match command {
+                    FinishCommand::Commit => conn.execute_batch("COMMIT").map_err(database_error),
+                    FinishCommand::Rollback => {
+                        if conn.is_autocommit() {
+                            Ok(())
+                        } else {
+                            conn.execute_batch("ROLLBACK").map_err(database_error)
+                        }
+                    }
+                };
+                (output, conn.is_autocommit())
             })
             .await;
-        lease.pending = None;
-        result.map_err(interact_error)??;
-        lease.dirty = false;
-        Ok(())
+        lease.state = LeaseState::InTransaction;
+        let (output, is_autocommit) = result.map_err(interact_error)?;
+        if is_autocommit {
+            lease.state = LeaseState::Clean;
+        }
+        output
     }
 }
 

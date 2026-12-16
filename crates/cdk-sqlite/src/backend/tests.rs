@@ -60,8 +60,8 @@ async fn missing_parent_directory_fails_to_open() {
 
 #[test]
 fn acquire_without_runtime_returns_error_before_constructing_or_waiting() {
-    let runtime = tokio::runtime::Runtime::new().unwrap();
-    let backend = runtime.block_on(async { SqliteBackend::new(Config::from(":memory:")).unwrap() });
+    // Pool construction does not require a Tokio runtime.
+    let backend = SqliteBackend::new(Config::from(":memory:")).unwrap();
 
     let error = without_runtime(backend.acquire()).unwrap_err();
     assert!(
@@ -71,6 +71,7 @@ fn acquire_without_runtime_returns_error_before_constructing_or_waiting() {
     assert_eq!(backend.inner.pool().status().size, 0);
 
     // The exhausted-pool path must not reach Tokio's timer without a runtime.
+    let runtime = tokio::runtime::Runtime::new().unwrap();
     let _conn = runtime.block_on(backend.acquire()).unwrap();
     let error = without_runtime(backend.acquire()).unwrap_err();
     assert!(
@@ -78,6 +79,25 @@ fn acquire_without_runtime_returns_error_before_constructing_or_waiting() {
         "unexpected error: {error}"
     );
     assert_eq!(backend.inner.pool().status().size, 1);
+}
+
+#[test]
+fn statement_without_runtime_returns_error_and_keeps_connection_usable() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let backend = SqliteBackend::new(Config::from(":memory:")).unwrap();
+    let conn = runtime.block_on(backend.acquire()).unwrap();
+
+    let error = without_runtime(conn.pluck(query("SELECT 1").unwrap())).unwrap_err();
+    assert!(
+        error.to_string().contains("Tokio runtime"),
+        "unexpected error: {error}"
+    );
+    assert_eq!(
+        runtime
+            .block_on(conn.pluck(query("SELECT 1").unwrap()))
+            .unwrap(),
+        Some(cdk_sql_common::value::Value::Integer(1))
+    );
 }
 
 #[test]

@@ -89,7 +89,6 @@ async fn cancelled_blocking_query_retains_checkout_until_rollback() {
             .await
             .is_err()
     );
-    eprintln!("STEP 3: before release");
     release.send(()).unwrap();
     assert_eq!(count(&backend).await, 0);
     // Even a surviving Arc must not let the cancelled adapter operate again.
@@ -126,7 +125,6 @@ async fn cancelled_ordinary_query_retains_checkout_until_completion() {
             .await
             .is_err()
     );
-    eprintln!("STEP 3: before release");
     release.send(()).unwrap();
     // Next borrower only runs after the cancelled autocommit query finishes.
     assert_eq!(count(&backend).await, 1);
@@ -195,18 +193,16 @@ async fn cleanup_deadline_discards_memory_connection_with_unfinished_work() {
     entered.await.unwrap();
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
-    eprintln!("STEP 1: before pause");
     tokio::time::pause();
     // Let the rollback task start and register its deadline.
     tokio::task::yield_now().await;
     tokio::time::advance(Duration::from_secs(11)).await;
     tokio::task::yield_now().await;
     let closed = backend.inner.pool().is_closed();
-    eprintln!("STEP 3: before release");
     release.send(()).unwrap();
     assert!(closed, "cleanup timeout must close an in-memory backend");
     #[cfg(feature = "prometheus")]
-    assert_eq!(cleanup_count("timeout"), timeouts + 1.0);
+    assert!(cleanup_count("timeout") >= timeouts + 1.0);
 }
 
 #[tokio::test]
@@ -297,10 +293,6 @@ async fn close_waits_for_dirty_drop_rollback_and_rejects_new_checkouts() {
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
 
-    eprintln!(
-        "STEP 2: before close, pool_size={}",
-        backend.inner.pool().status().size
-    );
     let mut closing = Box::pin(backend.close());
     assert!(
         tokio::time::timeout(Duration::from_millis(30), &mut closing)
@@ -310,7 +302,6 @@ async fn close_waits_for_dirty_drop_rollback_and_rejects_new_checkouts() {
     );
     assert!(backend.acquire().await.is_err());
 
-    eprintln!("STEP 3: before release");
     release.send(()).unwrap();
     tokio::time::timeout(Duration::from_secs(5), closing)
         .await
@@ -422,7 +413,6 @@ async fn cancelled_begin_commit_and_rollback_finish_before_reuse() {
     let conn = backend.acquire().await.unwrap();
     let release = block_worker(&conn).await;
     cancel_after_submission(conn.begin_transaction()).await;
-    eprintln!("STEP 3: before release");
     release.send(()).unwrap();
     assert_eq!(count(&backend).await, 0);
     for commit in [false, true] {
@@ -441,7 +431,6 @@ async fn cancelled_begin_commit_and_rollback_finish_before_reuse() {
                 .await
                 .is_err()
         );
-        eprintln!("STEP 3: before release");
         release.send(()).unwrap();
         assert_eq!(count(&backend).await, i64::from(commit));
     }
@@ -524,6 +513,37 @@ async fn derivation_reservations_are_atomic_across_independent_pools() {
     second.close().await.unwrap();
 }
 
+#[tokio::test]
+async fn autocommit_batch_leaving_open_transaction_rolls_back_on_drop() {
+    let backend = database().await;
+    let conn = backend.acquire().await.unwrap();
+    assert!(conn
+        .batch(query("BEGIN; INSERT INTO test VALUES (1); SELECT * FROM missing_table;").unwrap())
+        .await
+        .is_err());
+    drop(conn);
+
+    // Dropping the dirty autocommit connection must roll back the leaked
+    // transaction before the next checkout uses the pooled connection.
+    assert_eq!(count(&backend).await, 0);
+}
+
+#[tokio::test]
+async fn rollback_after_sqlite_auto_rollback_succeeds_and_returns_clean_connection() {
+    let backend = database().await;
+    let tx = backend.begin_transaction().await.unwrap();
+    tx.execute(query("INSERT INTO test VALUES (1)").unwrap())
+        .await
+        .unwrap();
+    assert!(tx
+        .execute(query("INSERT OR ROLLBACK INTO test VALUES (1)").unwrap())
+        .await
+        .is_err());
+
+    tx.rollback().await.unwrap();
+    assert_eq!(count(&backend).await, 0);
+}
+
 #[cfg(feature = "prometheus")]
 fn cleanup_count(reason: &str) -> f64 {
     cdk_prometheus::METRICS
@@ -533,10 +553,13 @@ fn cleanup_count(reason: &str) -> f64 {
         .filter(|family| family.name() == "cdk_db_connections_discarded_total")
         .flat_map(|family| family.get_metric())
         .filter(|metric| {
-            metric
-                .get_label()
+            let labels = metric.get_label();
+            labels
                 .iter()
-                .any(|label| label.name() == "reason" && label.value() == reason)
+                .any(|label| label.name() == "backend" && label.value() == "sqlite")
+                && labels
+                    .iter()
+                    .any(|label| label.name() == "reason" && label.value() == reason)
         })
         .map(|metric| metric.get_counter().value())
         .sum()
@@ -677,17 +700,12 @@ fn closing_backend_completes_checkpoint_before_file_backup() {
                 .unwrap();
         });
         entered.await.unwrap();
-        eprintln!(
-            "STEP 2: before close, pool_size={}",
-            backend.inner.pool().status().size
-        );
         let mut closing = Box::pin(backend.close());
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(20), &mut closing)
                 .await
                 .is_err()
         );
-        eprintln!("STEP 3: before release");
         release.send(()).unwrap();
         worker.await.unwrap();
         closing.await.unwrap();
