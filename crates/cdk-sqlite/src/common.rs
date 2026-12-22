@@ -232,43 +232,6 @@ impl DatabasePool for SqliteConnectionManager {
     }
 }
 
-impl From<PathBuf> for SqliteConfig {
-    fn from(path: PathBuf) -> Self {
-        path.to_str().unwrap_or_default().into()
-    }
-}
-
-impl From<(PathBuf, SqlcipherKey)> for SqliteConfig {
-    fn from((path, password): (PathBuf, SqlcipherKey)) -> Self {
-        (path.to_str().unwrap_or_default(), password).into()
-    }
-}
-
-impl From<&PathBuf> for SqliteConfig {
-    fn from(path: &PathBuf) -> Self {
-        path.to_str().unwrap_or_default().into()
-    }
-}
-
-impl From<&str> for SqliteConfig {
-    fn from(path: &str) -> Self {
-        if path.contains(":memory:") {
-            Self::memory()
-        } else {
-            Self {
-                location: Location::File(DatabaseFile(path.into())),
-                password: None,
-            }
-        }
-    }
-}
-
-impl From<(&str, SqlcipherKey)> for SqliteConfig {
-    fn from((path, password): (&str, SqlcipherKey)) -> Self {
-        Self::from(path).with_password(password)
-    }
-}
-
 /// Convert cdk_sql_common::value::Value to a SQLite value
 #[inline(always)]
 pub fn to_sqlite(v: Value) -> sqlite_thin::types::Value {
