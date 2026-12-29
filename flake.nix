@@ -523,6 +523,7 @@
             else if
               builtins.match ".*cdk-http-client.*" cargoArgs != null
               || builtins.match ".*cdk-mint-rpc.*" cargoArgs != null
+              || builtins.match ".*cdk-sqlite.*" cargoArgs != null
             then
               "--lib --tests"
             else
@@ -535,11 +536,13 @@
           "cargo test --profile ci --tests -p cdk-http-client"
           "cargo test --profile ci --bins -p cdk-cli"
           "cargo test --profile ci --tests -p cdk-mint-rpc"
+          "cargo test --profile ci --tests -p cdk-sqlite"
           "cargo test --profile ci --lib -p cdk-nostr --all-features"
         ];
 
         prFeatureTestCommands = [
           "cargo test --profile ci --lib -p cdk-sqlite --features sqlcipher"
+          "cargo test --profile ci -p cdk-sqlite --features prometheus"
           "cargo test --profile ci --bins -p cdk-cli --features sqlcipher,redb"
           "cargo test --profile ci --lib -p cdk-common --no-default-features --features wallet"
           "cargo test --profile ci --lib -p cdk-common --no-default-features --features mint"
@@ -1027,6 +1030,7 @@
             "-p cdk-redb"
             "-p cdk-sqlite"
             "-p cdk-sqlite --features sqlcipher"
+            "-p cdk-sqlite --features prometheus"
             "-p cdk-cli"
             "-p cdk-cli --features sqlcipher"
             "-p cdk-cli --features redb"
@@ -1954,6 +1958,7 @@
                 shellHook = commonShellHook + pgShellHook + redisShellHook;
                 buildInputs = baseBuildInputs ++ [
                   stable_toolchain
+                  pkgs.python3
                 ];
                 inherit nativeBuildInputs;
 
