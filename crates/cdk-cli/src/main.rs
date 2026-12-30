@@ -13,7 +13,7 @@ use cdk::cdk_database::WalletDatabase;
 use cdk::nuts::CurrencyUnit;
 #[cfg(feature = "redb")]
 use cdk_redb::WalletRedbDatabase;
-use cdk_sqlite::WalletSqliteDatabase;
+use cdk_sqlite::{SqliteConfig, WalletSqliteDatabase};
 use clap::{Parser, Subcommand, ValueEnum};
 use tracing::Level;
 use tracing_subscriber::EnvFilter;
@@ -132,7 +132,7 @@ enum Commands {
     DecodeToken(sub_commands::decode_token::DecodeTokenSubCommand),
     /// Balance
     Balance,
-    /// Pay bolt11 invoice
+    /// Pay a Lightning, onchain, or custom payment request
     Melt(sub_commands::melt::MeltSubCommand),
     /// Claim pending mint quotes that have been paid
     MintPending,
@@ -224,11 +224,14 @@ async fn main() -> Result<()> {
     {
         #[cfg(not(feature = "sqlcipher"))]
         WalletStore::Sqlite => {
-            Arc::new(WalletSqliteDatabase::new(&work_dir.join("cdk-cli.sqlite")).await?)
+            let config = SqliteConfig::file(work_dir.join("cdk-cli.sqlite"))?;
+            Arc::new(WalletSqliteDatabase::new(config).await?)
         }
         #[cfg(feature = "sqlcipher")]
         WalletStore::Sqlcipher(password) => {
-            Arc::new(WalletSqliteDatabase::new((work_dir.join("cdk-cli.sqlite"), password)).await?)
+            let config =
+                SqliteConfig::file(work_dir.join("cdk-cli.sqlite"))?.with_password(password);
+            Arc::new(WalletSqliteDatabase::new(config).await?)
         }
         #[cfg(feature = "redb")]
         WalletStore::Redb => Arc::new(WalletRedbDatabase::new(&work_dir.join("cdk-cli.redb"))?),

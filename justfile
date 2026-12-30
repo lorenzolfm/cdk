@@ -70,7 +70,23 @@ new-migration target name:
 
 final-check: lint clippy test
 
-quick-check: lint clippy test-units
+quick-check: changelog-check lint clippy test-units
+
+# Validate pending changelog fragments.
+changelog-check:
+  @python3 misc/changelog.py check
+
+# Print the combined Unreleased section without changing files.
+changelog-preview:
+  @python3 misc/changelog.py preview
+
+# Prepare a dated release and consume its fragments (VERSION is X.Y.Z).
+changelog-release VERSION:
+  @python3 misc/changelog.py release "$1"
+
+# Exercise changelog tooling in temporary directories.
+test-changelog:
+  python3 -B -m unittest discover -s misc/tests -p 'test_changelog.py'
 
 # Compile the mint management RPC schemas.
 proto-build:
@@ -242,6 +258,7 @@ test:
   cargo test --tests -p cdk-http-client
   cargo test --bins -p cdk-cli
   cargo test --tests -p cdk-mint-rpc
+  cargo test --tests -p cdk-sqlite
 
   # Run the mint integration test (from the pre-built nextest archive when
   # CDK_ITEST_ARCHIVE is set, otherwise via cargo test)
@@ -258,6 +275,7 @@ test-units:
   cargo test --tests -p cdk-http-client
   cargo test --bins -p cdk-cli
   cargo test --tests -p cdk-mint-rpc
+  cargo test --tests -p cdk-sqlite
 
   # run doc tests
   cargo test --doc
