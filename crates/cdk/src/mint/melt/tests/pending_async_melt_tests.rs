@@ -15,7 +15,7 @@ use cdk_common::payment::{
 };
 use cdk_common::{Amount, MeltQuoteBolt11Request, PaymentMethod, ProofsMethods};
 use cdk_fake_wallet::{create_fake_invoice, FakeInvoiceDescription, FakeWallet};
-use futures::Stream;
+use futures::{FutureExt, Stream};
 
 use crate::mint::{Mint, MintBuilder, MintMeltLimits};
 use crate::test_helpers::mint::mint_test_proofs;
@@ -287,6 +287,59 @@ fn create_test_melt_request(
     quote: &MeltQuote,
 ) -> cdk_common::nuts::MeltRequest<cdk_common::QuoteId> {
     cdk_common::nuts::MeltRequest::new(quote.id.clone(), proofs.clone(), None)
+}
+
+#[tokio::test]
+async fn expired_melt_quote_is_rejected_before_payment() {
+    let backend = Arc::new(NoEventPendingBackend::new(1, Some(MeltQuoteState::Paid)));
+    let mint = create_pending_test_mint(backend.clone()).await.unwrap();
+    let proofs = mint_test_proofs(&mint, Amount::from(64)).await.unwrap();
+    let ys = proofs.ys().unwrap();
+    let db = mint.localstore();
+    let states = db.get_proofs_states(&ys).await.unwrap();
+    mint.set_quote_ttl(QuoteTTL::new(3600, 0)).await.unwrap();
+    let quote = create_test_melt_quote(&mint, Amount::from(32_000)).await;
+    let request = create_test_melt_request(&proofs, &quote);
+
+    assert!(matches!(
+        mint.melt(&request).await,
+        Err(Error::ExpiredQuote(expiry, now)) if expiry == quote.expiry && expiry <= now
+    ));
+    assert!(backend.dispatch_reached.notified().now_or_never().is_none());
+    assert_eq!(db.get_melt_quote(&quote.id).await.unwrap().unwrap(), quote);
+    assert_eq!(db.get_proofs_states(&ys).await.unwrap(), states);
+}
+
+#[tokio::test]
+async fn valid_melt_quote_is_paid() {
+    let backend = NoEventPendingBackend::new(1, None).with_dispatch_status(MeltQuoteState::Paid);
+    let mint = create_pending_test_mint(Arc::new(backend)).await.unwrap();
+    let proofs = mint_test_proofs(&mint, Amount::from(64)).await.unwrap();
+    let quote = create_test_melt_quote(&mint, Amount::from(32_000)).await;
+    let request = create_test_melt_request(&proofs, &quote);
+
+    let response = mint.melt(&request).await.unwrap().await.unwrap();
+    assert_eq!(response.state(), MeltQuoteState::Paid);
+}
+
+#[tokio::test]
+async fn pending_melt_completes_after_quote_expiry() {
+    let backend = Arc::new(NoEventPendingBackend::new(3, Some(MeltQuoteState::Paid)));
+    let mint = create_pending_test_mint(backend).await.unwrap();
+    let proofs = mint_test_proofs(&mint, Amount::from(64)).await.unwrap();
+    mint.set_quote_ttl(QuoteTTL::new(3600, 2)).await.unwrap();
+    let quote = create_test_melt_quote(&mint, Amount::from(32_000)).await;
+    let request = create_test_melt_request(&proofs, &quote);
+
+    let pending = mint.melt(&request).await.unwrap();
+    let checked = mint.check_melt_quote(&quote.id, None).await.unwrap();
+    assert_eq!(checked.state(), MeltQuoteState::Pending);
+    drop(pending);
+
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(cdk_common::util::unix_time() >= quote.expiry);
+    let checked = mint.check_melt_quote(&quote.id, None).await.unwrap();
+    assert_eq!(checked.state(), MeltQuoteState::Paid);
 }
 
 /// A terminal status poll is an authoritative outcome by backend contract:

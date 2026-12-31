@@ -342,6 +342,12 @@ impl MeltSaga<Initial> {
             }
         }
 
+        let now = cdk_common::util::unix_time();
+        if quote.expiry <= now {
+            tx.rollback().await?;
+            return Err(Error::ExpiredQuote(quote.expiry, now));
+        }
+
         // Arm the melt execution lock in the same transaction that moves the
         // quote to Pending, so any consistent read of a Pending quote also
         // shows the executor that owns its outcome.
