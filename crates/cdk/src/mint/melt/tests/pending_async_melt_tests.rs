@@ -325,21 +325,41 @@ async fn valid_melt_quote_is_paid() {
 #[tokio::test]
 async fn pending_melt_completes_after_quote_expiry() {
     let backend = Arc::new(NoEventPendingBackend::new(3, Some(MeltQuoteState::Paid)));
-    let mint = create_pending_test_mint(backend).await.unwrap();
+    let dir = std::env::temp_dir().join(format!("cdk-melt-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("mint.sqlite");
+    let db = cdk_sqlite::MintSqliteDatabase::new(&path).await.unwrap();
+    // Expire the quote as soon as it enters Pending, independent of scheduler delays.
+    sqlite_thin::Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER expire_pending_quote AFTER UPDATE OF state ON melt_quote
+             WHEN NEW.state = 'PENDING'
+             BEGIN
+                 UPDATE melt_quote SET expiry = 1 WHERE id = NEW.id;
+             END;",
+        )
+        .unwrap();
+    let mint = build_pending_test_mint(Arc::new(db), backend)
+        .await
+        .unwrap();
     let proofs = mint_test_proofs(&mint, Amount::from(64)).await.unwrap();
-    mint.set_quote_ttl(QuoteTTL::new(3600, 2)).await.unwrap();
     let quote = create_test_melt_quote(&mint, Amount::from(32_000)).await;
     let request = create_test_melt_request(&proofs, &quote);
 
     let pending = mint.melt(&request).await.unwrap();
     let checked = mint.check_melt_quote(&quote.id, None).await.unwrap();
     assert_eq!(checked.state(), MeltQuoteState::Pending);
+    assert_eq!(checked.expiry(), 1);
     drop(pending);
 
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    assert!(cdk_common::util::unix_time() >= quote.expiry);
     let checked = mint.check_melt_quote(&quote.id, None).await.unwrap();
+    assert_eq!(checked.expiry(), 1);
     assert_eq!(checked.state(), MeltQuoteState::Paid);
+
+    mint.stop().await.unwrap();
+    drop(mint);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// A terminal status poll is an authoritative outcome by backend contract:
